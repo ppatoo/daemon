@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use daemon_jobs::{run_child, Failure, Progress};
+use daemon_jobs::{run_child_stopping, Failure, Progress, StopSignal};
 use serde::Serialize;
 use tokio::sync::watch;
 
@@ -337,7 +337,7 @@ pub async fn install(
         .await;
     let env = script_env(&distro, &packages);
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let outcome = run_child(
+    let outcome = run_child_stopping(
         "sh",
         &["-c", INSTALL_SCRIPT],
         None,
@@ -346,6 +346,12 @@ pub async fn install(
         cancel,
         progress,
         None,
+        // Pacman only removes its database lock on SIGINT.
+        if matches!(distro, Distro::Pacman) {
+            StopSignal::Interrupt
+        } else {
+            StopSignal::Term
+        },
     )
     .await;
     if !outcome.success() {

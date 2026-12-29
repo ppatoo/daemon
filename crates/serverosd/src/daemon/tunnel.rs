@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use daemon_deploy::proxy::Proxy;
-use daemon_jobs::{run_child, Failure, Progress};
+use daemon_jobs::{run_child, run_child_stopping, Failure, Progress, StopSignal};
 use daemon_protocol::TunnelAction;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -209,7 +209,7 @@ async fn up(
             progress
                 .line("cloudflared is not installed: installing it from Cloudflare's package repository")
                 .await;
-            let outcome = run_child(
+            let outcome = run_child_stopping(
                 "sh",
                 &["-c", INSTALL_SCRIPT],
                 None,
@@ -218,6 +218,9 @@ async fn up(
                 cancel,
                 progress,
                 None,
+                // The script may be installing with pacman on Arch, which
+                // removes its database lock only on SIGINT.
+                StopSignal::Interrupt,
             )
             .await;
             if !outcome.success() {

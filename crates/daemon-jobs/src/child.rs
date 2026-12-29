@@ -33,6 +33,18 @@ impl ChildOutcome {
 
 const TAIL_LINES: usize = 40;
 
+/// How a child is asked to stop when its job is cancelled or times out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StopSignal {
+    /// SIGTERM, then SIGKILL after a grace period. What most programs
+    /// expect.
+    #[default]
+    Term,
+    /// SIGINT first, then SIGTERM, then SIGKILL. Pacman exits on SIGTERM
+    /// without removing its database lock, but removes it on SIGINT.
+    Interrupt,
+}
+
 /// Names the dynamic loader, libc and shells read from a process's own
 /// environment: a value under one of these changes what code the process
 /// loads or which files it reads. No child the daemon starts as root is
@@ -144,8 +156,36 @@ pub async fn run_child(
     progress: &Progress,
     run_as: Option<(u32, u32)>,
 ) -> ChildOutcome {
+    run_child_stopping(
+        program,
+        args,
+        cwd,
+        env,
+        timeout,
+        cancel,
+        progress,
+        run_as,
+        StopSignal::Term,
+    )
+    .await
+}
+
+/// [`run_child`], with [`StopSignal`] choosing how the child is asked to
+/// stop when the job is cancelled or times out.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_child_stopping(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    env: &[(&str, &str)],
+    timeout: Duration,
+    cancel: &mut watch::Receiver<bool>,
+    progress: &Progress,
+    run_as: Option<(u32, u32)>,
+    stop: StopSignal,
+) -> ChildOutcome {
     run_child_with(
-        program, args, cwd, env, timeout, cancel, progress, run_as, None, None,
+        program, args, cwd, env, timeout, cancel, progress, run_as, None, None, stop,
     )
     .await
 }
@@ -179,6 +219,7 @@ pub async fn run_child_fed(
         run_as,
         Some(input),
         None,
+        StopSignal::Term,
     )
     .await
 }
@@ -213,6 +254,7 @@ pub async fn run_child_into(
         run_as,
         None,
         Some(out),
+        StopSignal::Term,
     )
     .await
 }
@@ -229,6 +271,7 @@ async fn run_child_with(
     run_as: Option<(u32, u32)>,
     input: Option<ChildInput>,
     output: Option<std::fs::File>,
+    stop: StopSignal,
 ) -> ChildOutcome {
     let mut command = Command::new(program);
     command
@@ -339,13 +382,13 @@ async fn run_child_with(
                 }
             }
             _ = &mut deadline => {
-                kill_group(&mut child).await;
+                stop_group(&mut child, stop).await;
                 ended = Some(|tail| ChildOutcome::TimedOut { tail });
                 break;
             }
             changed = cancel.changed() => {
                 if changed.is_ok() && *cancel.borrow() {
-                    kill_group(&mut child).await;
+                    stop_group(&mut child, stop).await;
                     ended = Some(|tail| ChildOutcome::Cancelled { tail });
                     break;
                 }
@@ -444,7 +487,17 @@ pub async fn capture_child(
     cancel: &mut watch::Receiver<bool>,
     max_lines: usize,
 ) -> Captured {
-    capture_child_as(program, args, env, timeout, cancel, max_lines, None).await
+    capture_child_stopping(
+        program,
+        args,
+        env,
+        timeout,
+        cancel,
+        max_lines,
+        None,
+        StopSignal::Term,
+    )
+    .await
 }
 
 /// [`capture_child`] as another user (`uid`, `gid`), like `run_child`'s
@@ -457,6 +510,32 @@ pub async fn capture_child_as(
     cancel: &mut watch::Receiver<bool>,
     max_lines: usize,
     run_as: Option<(u32, u32)>,
+) -> Captured {
+    capture_child_stopping(
+        program,
+        args,
+        env,
+        timeout,
+        cancel,
+        max_lines,
+        run_as,
+        StopSignal::Term,
+    )
+    .await
+}
+
+/// [`capture_child`], with [`StopSignal`] choosing how the child is asked
+/// to stop when the job is cancelled or times out.
+#[allow(clippy::too_many_arguments)]
+pub async fn capture_child_stopping(
+    program: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    timeout: Duration,
+    cancel: &mut watch::Receiver<bool>,
+    max_lines: usize,
+    run_as: Option<(u32, u32)>,
+    stop: StopSignal,
 ) -> Captured {
     let mut command = Command::new(program);
     command
@@ -542,11 +621,11 @@ pub async fn capture_child_as(
         match next {
             Next::Exited(status) => break status,
             Next::TimedOut => {
-                kill_group(&mut child).await;
+                stop_group(&mut child, stop).await;
                 return Captured::TimedOut;
             }
             Next::Cancelled => {
-                kill_group(&mut child).await;
+                stop_group(&mut child, stop).await;
                 return Captured::Cancelled;
             }
             Next::Continue => {}
@@ -578,19 +657,50 @@ pub async fn capture_child_as(
     }
 }
 
-async fn kill_group(child: &mut tokio::process::Child) {
+const SIGINT: i32 = 2;
+
+async fn stop_group(child: &mut tokio::process::Child, stop: StopSignal) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
-        unsafe {
-            libc_kill(-(pid as i32), 15);
+        let group = -(pid as i32);
+        if stop == StopSignal::Interrupt {
+            unsafe {
+                libc_kill(group, SIGINT);
+            }
+            if wait_for_exit(child, Duration::from_secs(5)).await {
+                return;
+            }
         }
-        tokio::time::sleep(Duration::from_secs(5)).await;
         unsafe {
-            libc_kill(-(pid as i32), 9);
+            libc_kill(group, 15);
+        }
+        if wait_for_exit(child, Duration::from_secs(5)).await {
+            return;
+        }
+        unsafe {
+            libc_kill(group, 9);
         }
     }
+    #[cfg(not(unix))]
+    let _ = stop;
 
     let _ = child.kill().await;
+}
+
+/// Waits up to `grace` for the child to exit, reaping it if it does.
+async fn wait_for_exit(child: &mut tokio::process::Child, grace: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 #[cfg(unix)]
@@ -897,6 +1007,152 @@ mod tests {
         )
         .await;
         assert_eq!(cancelled, Captured::Cancelled);
+    }
+
+    /// A script that traps both SIGINT and SIGTERM, reporting which one
+    /// stopped it. Not `sleep` in the loop: `sleep` in a foreground list
+    /// makes the shell wait for it, and dash defers the trap until it's done.
+    fn trapped_script(error: bool) -> String {
+        let signal = if error { " >&2" } else { "" };
+        format!(
+            "trap 'echo got-int{signal}; exit 0' INT; \
+             trap 'echo got-term{signal}; exit 1' TERM; \
+             printf 'ready\\n'{signal}; \
+             while :; do :; done"
+        )
+    }
+
+    #[tokio::test]
+    async fn interrupt_asks_a_cancelled_pacman_like_process_with_sigint_first() {
+        let (progress, _rx) = progress();
+        let (cancel_tx, mut cancel) = watch::channel(false);
+        let script = trapped_script(false);
+        let child = tokio::spawn(async move {
+            let outcome = run_child_stopping(
+                "sh",
+                &["-c", &script],
+                None,
+                &[],
+                Duration::from_secs(30),
+                &mut cancel,
+                &progress,
+                None,
+                StopSignal::Interrupt,
+            )
+            .await;
+            (outcome, cancel)
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        cancel_tx.send(true).unwrap();
+        let (outcome, _cancel) = tokio::time::timeout(Duration::from_secs(5), child)
+            .await
+            .expect("stopped promptly on SIGINT, without waiting for SIGTERM")
+            .unwrap();
+
+        let ChildOutcome::Cancelled { tail } = outcome else {
+            panic!("not cancelled: {outcome:?}");
+        };
+        assert!(tail.iter().any(|l| l == "got-int"), "{tail:?}");
+        assert!(!tail.iter().any(|l| l == "got-term"), "{tail:?}");
+    }
+
+    #[tokio::test]
+    async fn term_doesnt_send_sigint_to_an_ordinary_job() {
+        let (progress, _rx) = progress();
+        let (cancel_tx, mut cancel) = watch::channel(false);
+        let script = trapped_script(false);
+        let child = tokio::spawn(async move {
+            let outcome = run_child(
+                "sh",
+                &["-c", &script],
+                None,
+                &[],
+                Duration::from_secs(30),
+                &mut cancel,
+                &progress,
+                None,
+            )
+            .await;
+            (outcome, cancel)
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        cancel_tx.send(true).unwrap();
+        let (outcome, _cancel) = tokio::time::timeout(Duration::from_secs(5), child)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let ChildOutcome::Cancelled { tail } = outcome else {
+            panic!("not cancelled: {outcome:?}");
+        };
+        assert!(tail.iter().any(|l| l == "got-term"), "{tail:?}");
+        assert!(!tail.iter().any(|l| l == "got-int"), "{tail:?}");
+    }
+
+    #[tokio::test]
+    async fn interrupt_asks_a_captured_listing_for_sigint_first() {
+        let (cancel_tx, mut cancel) = watch::channel(false);
+        let child = tokio::spawn(async move {
+            let script = trapped_script(true);
+            let captured = capture_child_stopping(
+                "sh",
+                &["-c", &script],
+                &[],
+                Duration::from_secs(30),
+                &mut cancel,
+                10,
+                None,
+                StopSignal::Interrupt,
+            )
+            .await;
+            (captured, cancel)
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        cancel_tx.send(true).unwrap();
+        let (captured, _cancel) = tokio::time::timeout(Duration::from_secs(5), child)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(captured, Captured::Cancelled);
+
+        // And a timeout asks the same way.
+        let (_cancel_tx, mut cancel) = watch::channel(false);
+        let script = trapped_script(true);
+        let captured = capture_child_stopping(
+            "sh",
+            &["-c", &script],
+            &[],
+            Duration::from_millis(300),
+            &mut cancel,
+            10,
+            None,
+            StopSignal::Interrupt,
+        )
+        .await;
+        assert_eq!(captured, Captured::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn interrupt_still_escalates_past_a_process_that_ignores_sigint() {
+        let (progress, _rx) = progress();
+        let (_cancel_tx, mut cancel) = watch::channel(false);
+        let started = std::time::Instant::now();
+        let outcome = run_child_stopping(
+            "sh",
+            &["-c", "trap '' INT TERM; while :; do :; done"],
+            None,
+            &[],
+            Duration::from_millis(300),
+            &mut cancel,
+            &progress,
+            None,
+            StopSignal::Interrupt,
+        )
+        .await;
+        assert!(matches!(outcome, ChildOutcome::TimedOut { .. }));
+        // SIGINT waited 5s, SIGTERM waited 5s, then SIGKILL.
+        assert!(started.elapsed() >= Duration::from_secs(9));
+        assert!(started.elapsed() < Duration::from_secs(20));
     }
 
     #[tokio::test]

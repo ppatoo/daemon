@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use daemon_core::Paths;
-use daemon_jobs::{run_child, Failure, Progress};
+use daemon_jobs::{run_child_stopping, Failure, Progress, StopSignal};
 use daemon_state::State;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -253,7 +253,7 @@ pub(crate) async fn install(
     } else {
         &[]
     };
-    let outcome = run_child(
+    let outcome = run_child_stopping(
         "sh",
         &["-c", &script],
         None,
@@ -262,6 +262,9 @@ pub(crate) async fn install(
         cancel,
         progress,
         None,
+        // The script may be installing with pacman on Arch, which removes
+        // its database lock only on SIGINT.
+        StopSignal::Interrupt,
     )
     .await;
     if outcome.success() {
