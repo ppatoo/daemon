@@ -61,8 +61,9 @@ pub fn run(paths: Paths) -> anyhow::Result<()> {
             info!(from, to, attempt, "running a freshly installed release");
             Some((from, to))
         }
-        BootDecision::RolledBack { from, to } => {
-            error!(from, to, "new release failed to start repeatedly; the previous binary was restored and will start now");
+        BootDecision::RolledBack { from, to, trouble } => {
+            let trouble = trouble.unwrap_or_else(|| "it never got as far as saying why".into());
+            error!(from, to, trouble, "new release failed to start repeatedly; the previous binary was restored and will start now");
             daemon_core::error_reports::flush(Duration::from_secs(2));
             std::process::exit(EXIT_RESTART);
         }
