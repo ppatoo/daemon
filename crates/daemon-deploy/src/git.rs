@@ -1,10 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use daemon_jobs::{
-    capture_child, run_child, run_child_stopping, Captured, ChildOutcome, Failure, Progress,
-    StopSignal,
-};
+use daemon_jobs::{capture_child, run_child, Captured, ChildOutcome, Failure, Progress};
 use serde::Serialize;
 use tokio::sync::watch;
 
@@ -635,7 +632,7 @@ async fn ensure_lfs(
     progress
         .line("the repository uses Git LFS and git-lfs is not installed: installing it")
         .await;
-    let outcome = run_child_stopping(
+    let outcome = run_child(
         "sh",
         &["-c", LFS_INSTALL_SCRIPT],
         None,
@@ -644,9 +641,6 @@ async fn ensure_lfs(
         cancel,
         progress,
         None,
-        // The script may be installing with pacman on Arch, which removes
-        // its database lock only on SIGINT.
-        StopSignal::Interrupt,
     )
     .await;
     if outcome.success() && has_lfs(cancel).await {

@@ -58,6 +58,16 @@ fn unsupported(name: &str) -> Failure {
     .with_next_step("Install Docker yourself (docs.docker.com/engine/install), then try again.")
 }
 
+/// How the install script is stopped when the job is cancelled: pacman
+/// only removes its database lock on SIGINT, the others get SIGTERM.
+fn stop_signal(distro: &Distro) -> StopSignal {
+    if matches!(distro, Distro::Pacman) {
+        StopSignal::Interrupt
+    } else {
+        StopSignal::Term
+    }
+}
+
 /// Which repository fits the machine, from `/etc/os-release`.
 pub fn distro(os_release: &str) -> Result<Distro, Failure> {
     let id = field(os_release, "ID")
@@ -337,6 +347,7 @@ pub async fn install(
         .await;
     let env = script_env(&distro, &packages);
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let stop = stop_signal(&distro);
     let outcome = run_child_stopping(
         "sh",
         &["-c", INSTALL_SCRIPT],
@@ -346,12 +357,7 @@ pub async fn install(
         cancel,
         progress,
         None,
-        // Pacman only removes its database lock on SIGINT.
-        if matches!(distro, Distro::Pacman) {
-            StopSignal::Interrupt
-        } else {
-            StopSignal::Term
-        },
+        stop,
     )
     .await;
     if !outcome.success() {
@@ -521,6 +527,13 @@ mod tests {
             )
         );
         assert!(INSTALL_SCRIPT.contains("pacman -S --noconfirm --needed $SOS_PACKAGES"));
+    }
+
+    #[test]
+    fn only_arch_asks_pacman_to_stop_with_sigint() {
+        assert_eq!(stop_signal(&Distro::Pacman), StopSignal::Interrupt);
+        assert_eq!(stop_signal(&apt("ubuntu", "noble")), StopSignal::Term);
+        assert_eq!(stop_signal(&dnf("fedora")), StopSignal::Term);
     }
 
     #[test]

@@ -220,6 +220,16 @@ fn install_script(manager: &str, packages: &[&str]) -> String {
     }
 }
 
+/// How the install script is stopped when the job is cancelled: pacman only
+/// removes its database lock on SIGINT, apt gets SIGTERM.
+fn stop_signal(manager: &str) -> StopSignal {
+    if manager == "pacman" {
+        StopSignal::Interrupt
+    } else {
+        StopSignal::Term
+    }
+}
+
 /// Installs packages from the machine's own repositories: apt, or pacman
 /// on Arch.
 pub(crate) async fn install(
@@ -262,9 +272,7 @@ pub(crate) async fn install(
         cancel,
         progress,
         None,
-        // The script may be installing with pacman on Arch, which removes
-        // its database lock only on SIGINT.
-        StopSignal::Interrupt,
+        stop_signal(manager),
     )
     .await;
     if outcome.success() {
@@ -412,6 +420,8 @@ mod tests {
             install_script("pacman", &["rsync", "sudo"]),
             "pacman -S --noconfirm --needed rsync sudo"
         );
+        assert_eq!(stop_signal("pacman"), StopSignal::Interrupt);
+        assert_eq!(stop_signal("apt-get"), StopSignal::Term);
     }
 
     #[test]
